@@ -1,0 +1,6 @@
+{
+  "name": "MercaoListo",
+  "description": "MercaoListo de Nexora Systems: 700 recetas offline en 4 dietas, perfiles familiares, lista consolidada con Modo Caja, comparador Rinde Más y cálculo referencial USD/Bs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

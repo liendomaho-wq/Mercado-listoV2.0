@@ -1,0 +1,164 @@
+name: Build MercaoListo APK
+
+on:
+  push:
+    branches: [ "main", "arena/**" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # para publicar/actualizar la Release con el APK y el log
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # AGP 9.1.1 / Gradle 9.3.1 / Kotlin 2.4.21 requieren JDK 21 para ejecutar Gradle.
+      # (Con JDK 17 el daemon de Gradle 9 y el compilador de Kotlin 2.4 fallan.)
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: "gradle"
+
+      # El proyecto compila contra API 36 (compileSdk 36): hay que instalar la
+      # plataforma y las build-tools en el runner si faltan. NOTA: el repo
+      # público de Google solo llega a API 36 / build-tools 36.0.0; API 37 no
+      # existe como paquete sdkmanager (por eso el intento anterior falló).
+      # Se usa sdkmanager directamente (setup-android@v3 falla en runners
+      # actuales) y se reporta el resultado como anotaciones. Ojo: sdkmanager
+      # emite progreso con \r, hay que convertirlo a \n antes de recortar.
+      - name: Setup Android SDK (API 36)
+        run: |
+          set +e
+          SDKMANAGER="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          echo "::notice::sdkmanager=$SDKMANAGER ANDROID_HOME=$ANDROID_HOME"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1
+          echo "::notice::Instalando platforms;android-36 y build-tools;36.0.0 ..."
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" > sdk-install.log 2>&1
+          status=$?
+          tr '\r' '\n' < sdk-install.log | grep -vE "^\s*\[[=\s]+\]\s*[0-9]+%" | tail -n 15 | while IFS= read -r line; do
+            safe=$(printf '%s' "$line" | cut -c1-400 | sed 's/%/%25/g')
+            if [ -n "$safe" ]; then echo "::notice::$safe"; fi
+          done
+          if [ $status -ne 0 ]; then
+            echo "::error::Fallo la instalacion del SDK 36 (exit $status). Paquetes platforms disponibles:"
+            "$SDKMANAGER" --list 2>/dev/null | tr '\r' '\n' | grep -E "platforms;android-" | head -n 25 | while IFS= read -r line; do
+              safe=$(printf '%s' "$line" | cut -c1-400 | sed 's/%/%25/g')
+              echo "::error::$safe"
+            done
+            exit 1
+          fi
+          echo "::notice::Plataformas instaladas: $(ls "$ANDROID_HOME/platforms" 2>/dev/null | tr '\n' ' ')"
+          echo "::notice::Build-tools instaladas: $(ls "$ANDROID_HOME/build-tools" 2>/dev/null | tr '\n' ' ')"
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # app/build.gradle.kts firma el tipo debug con ${rootDir}/debug.keystore,
+      # un archivo que está en .gitignore y NO existe en clones limpios/CI.
+      # Sin esto la build muere en validateSigningDebug:
+      #   "Keystore file '.../debug.keystore' not found for signing config 'debugConfig'"
+      - name: Prepare debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          else
+            echo "debug.keystore ya existe, se reutiliza"
+          fi
+
+      # shell: bash explicito + pipefail: sin esto, el `| tee` enmascara el
+      # exit code de Gradle y el paso sale en verde aunque la build falle.
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee build-output.log
+
+      # Si algo falla, publica las primeras líneas de error como anotaciones
+      # (visibles en la pestaña Actions y vía API) para diagnosticar sin descargar logs.
+      - name: Report build errors
+        if: failure()
+        run: |
+          LOG=build-output.log
+          CLEAN=build-output.clean.log
+          tr '\r' '\n' < "$LOG" > "$CLEAN" 2>/dev/null || cp "$LOG" "$CLEAN" 2>/dev/null || true
+          echo "::error::*** Errores de compilacion (extracto) ***"
+          grep -E "^e: |^FAILURE:|What went wrong|> Task .*FAILED|error:|Exception|Caused by:" "$CLEAN" 2>/dev/null | head -n 40 | while IFS= read -r line; do
+            safe=$(printf '%s' "$line" | cut -c1-400 | sed 's/%/%25/g')
+            echo "::error::$safe"
+          done || true
+          echo "::error::*** Ultimas 40 lineas del log ***"
+          tail -n 40 "$CLEAN" 2>/dev/null | while IFS= read -r line; do
+            safe=$(printf '%s' "$line" | cut -c1-400 | sed 's/%/%25/g')
+            echo "::error::$safe"
+          done || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-output.log
+          if-no-files-found: ignore
+
+      # Diagnóstico + copia del APK a la raíz con nombre estable, sin depender
+      # de la ruta exacta de salida de AGP.
+      - name: Locate built APK
+        run: |
+          echo "::notice::Buscando .apk/.aab en todo app/build ..."
+          find app/build -name "*.apk" -o -name "*.aab" 2>/dev/null | head -n 20 | while IFS= read -r f; do echo "::notice::ENCONTRADO: $f"; done
+          echo "::notice::Directorios bajo app/build/outputs:"
+          find app/build/outputs -type d 2>/dev/null | head -n 30 | while IFS= read -r d; do echo "::notice::$d"; done
+          APK="$(find app/build -name '*.apk' -type f | head -n 1)"
+          if [ -z "$APK" ]; then
+            echo "::error::Sin APK tras assembleDebug. Probando tarea explicita :app:packageDebug ..."
+            ./gradlew :app:packageDebug --console=plain > package-debug.log 2>&1 || true
+            tail -n 30 package-debug.log | while IFS= read -r line; do
+              safe=$(printf '%s' "$line" | cut -c1-300 | sed 's/%/%25/g')
+              echo "::notice::$safe"
+            done || true
+            APK="$(find app/build -name '*.apk' -type f | head -n 1)"
+            echo "::notice::Tras packageDebug, APK: $APK"
+          fi
+          if [ -z "$APK" ]; then
+            echo "::error::Sigue sin haber APK ni con packageDebug explicito"
+            find app/build -type f 2>/dev/null | head -n 40 | while IFS= read -r f; do echo "::error::$f"; done
+            exit 1
+          fi
+          cp "$APK" MercaoListo-debug.apk
+          ls -lh MercaoListo-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MercaoListo-debug-apk
+          path: MercaoListo-debug.apk
+          if-no-files-found: error
+
+      # Publica el APK en una Release estable para descargarlo desde el navegador:
+      # https://github.com/liendomaho-wq/Mercadolistov-1.0/releases/tag/latest-apk
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest-apk >/dev/null 2>&1 || \
+            gh release create latest-apk --prerelease \
+              --title "MercaoListo APK (ultima compilacion)" \
+              --notes "APK debug de MercaoListo generado automaticamente por GitHub Actions (run ${{ github.run_id }}). Se actualiza en cada build verde."
+          gh release upload latest-apk MercaoListo-debug.apk --clobber
+          echo "::notice::APK publicado en https://github.com/${{ github.repository }}/releases/tag/latest-apk"
+
+      # (El APK se entrega como artefacto del run y como asset de la Release
+      # 'latest-apk'; no se commitea al repo para no inflar el historial.)
