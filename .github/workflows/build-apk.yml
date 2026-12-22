@@ -18,8 +18,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # AGP 9.1.1 / Gradle 9.3.1 / Kotlin 2.4.21 requieren JDK 21 para ejecutar Gradle.
-      # (Con JDK 17 el daemon de Gradle 9 y el compilador de Kotlin 2.4 fallan.)
+      # Se usa JDK 21 por consistencia con android.yml: las pruebas Robolectric
+      # fijadas en SDK 36 exigen Java 21. AGP 9.1.1/Gradle 9.3.1 admiten JDK 17+,
+      # pero el proyecto estandariza JDK 21 en CI.
       - name: Setup JDK 21
         uses: actions/setup-java@v4
         with:
@@ -148,7 +149,7 @@ jobs:
           if-no-files-found: error
 
       # Publica el APK en una Release estable para descargarlo desde el navegador:
-      # https://github.com/liendomaho-wq/Mercadolistov-1.0/releases/tag/latest-apk
+      # https://github.com/liendomaho-wq/Mercado-listoV2.0/releases/tag/latest-apk
       - name: Publish APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
